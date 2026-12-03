@@ -413,48 +413,6 @@ namespace StackExchange.Redis.Protocol
                 prefix);
         }
 
-        internal readonly RespRequestFrame CopyForEval(string script, int requestOffset, int requestHeaderLength)
-        {
-            Debug.Assert(NoReturn);
-            Debug.Assert(Command == RedisCommand.EVALSHA_RO || Command == RedisCommand.EVALSHA);
-
-            var array = Array ?? throw new ObjectDisposedException(nameof(RespRequestFrame));
-
-            var start = _start - requestOffset;
-            var length = _length + requestOffset;
-            var span = new Span<byte>(array, start, length);
-
-            new ReadOnlySpan<byte>(array, _start, requestHeaderLength).CopyTo(span);
-            var offset = requestHeaderLength;
-
-            RedisCommand command;
-            if (Command == RedisCommand.EVALSHA_RO)
-            {
-                command = RedisCommand.EVAL_RO;
-                "$7\r\nEVAL_RO\r\n$"u8.CopyTo(span.Slice(offset));
-                offset += 14;
-            }
-            else
-            {
-                command = RedisCommand.EVAL;
-                "$4\r\nEVAL\r\n$"u8.CopyTo(span.Slice(offset));
-                offset += 11;
-            }
-
-            var scriptValue = new RedisValue(script);
-            var scriptLength = scriptValue.GetByteCount();
-
-            Span<byte> scriptLengthUtf8 = stackalloc byte[10 + 2];
-            var scriptLengthUtf8Written = RespWire.WriteRaw(scriptLengthUtf8, scriptLength);
-
-            scriptLengthUtf8.Slice(0, scriptLengthUtf8Written).CopyTo(span.Slice(offset));
-            offset += scriptLengthUtf8Written;
-
-            scriptValue.CopyTo(span.Slice(offset));
-
-            return new(_buffer, start, length, _argCount, Slot, _keyMarks, command, Database);
-        }
-
         internal void EnsureDispose()
         {
             var buffer = _buffer;
