@@ -413,15 +413,6 @@ namespace StackExchange.Redis.Protocol
                 prefix);
         }
 
-        internal void EnsureDispose()
-        {
-            var buffer = _buffer;
-            _buffer = null;
-
-            if (buffer is byte[] arr) ArrayPool<byte>.Shared.Return(arr);
-            else if (buffer is IMemoryOwner<byte> owner) owner.Dispose();
-        }
-
         /// <summary>Return the underlying buffer to the pool; safe to call more than once.</summary>
         public void Dispose()
         {
