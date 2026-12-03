@@ -35,14 +35,7 @@ public class RespSurfaceScriptsTests
 
         protected override void OnSent(in RespRequest request)
         {
-            if (ParkRequests)
-            {
-                if (!request.TryRetain(out var retained))
-                {
-                    retained = request.CopyForCacheKey();
-                }
-                Parked.Add(retained);
-            }
+            if (ParkRequests && request.TryRetain(out var retained)) Parked.Add(retained);
         }
     }
 
