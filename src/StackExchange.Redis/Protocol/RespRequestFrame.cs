@@ -54,7 +54,7 @@ namespace StackExchange.Redis.Protocol
             _start = start;
             _length = length;
             _keyMarks = keyMarks;
-            _argCount = argCount;
+            ArgCount = argCount;
             Slot = slot;
             Command = command;
             Database = database;
@@ -80,10 +80,8 @@ namespace StackExchange.Redis.Protocol
         /// </remarks>
         public int Database { get; }
 
-        private readonly int _argCount;
-
         /// <summary>The number of RESP arguments, including the command itself.</summary>
-        public readonly int ArgCount => _argCount < 0 ? ~_argCount : _argCount;
+        public int ArgCount { get; }
 
         /// <summary>
         /// Which command this is, for everything downstream that has to know WHAT is being sent rather than
