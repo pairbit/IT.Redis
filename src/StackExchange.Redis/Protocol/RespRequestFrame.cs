@@ -48,27 +48,13 @@ namespace StackExchange.Redis.Protocol
             }
         }
 
-        private RespRequestFrame(object? buffer, int start, int length, int argCount, int slot, ulong keyMarks, RedisCommand command, int database)
+        internal RespRequestFrame(byte[] buffer, int start, int length, int argCount, int slot, ulong keyMarks, RedisCommand command, int database = -1)
         {
             _buffer = buffer;
             _start = start;
             _length = length;
             _keyMarks = keyMarks;
             _argCount = argCount;
-            Slot = slot;
-            Command = command;
-            Database = database;
-        }
-
-        internal RespRequestFrame(byte[] buffer, int start, int length, int argCount, int slot, ulong keyMarks, RedisCommand command, int database = -1, bool noReturn = false)
-        {
-            Debug.Assert(argCount >= 0);
-
-            _buffer = buffer;
-            _start = start;
-            _length = length;
-            _keyMarks = keyMarks;
-            _argCount = noReturn ? ~argCount : argCount;
             Slot = slot;
             Command = command;
             Database = database;
@@ -119,8 +105,6 @@ namespace StackExchange.Redis.Protocol
 
         /// <summary>The combined cluster slot, or <see cref="ServerSelectionStrategy.NoSlot"/>/<see cref="ServerSelectionStrategy.MultipleSlots"/>.</summary>
         public int Slot { get; }
-
-        private readonly bool NoReturn => _argCount < 0;
 
         /// <summary>The rendered frame.</summary>
         public readonly ReadOnlySpan<byte> Span => new(Array, _start, _length);
@@ -354,11 +338,8 @@ namespace StackExchange.Redis.Protocol
             _buffer = null; // ownership moves to the lease
 
             RefCountedBuffer? lease = null;
-            if (!NoReturn)
-            {
-                if (buffer is byte[] array) lease = RefCountedBuffer.Adopt(array, array.Length);
-                else if (buffer is IMemoryOwner<byte> memoryOwner) lease = RefCountedBuffer.Adopt(memoryOwner, _length);
-            }
+            if (buffer is byte[] array) lease = RefCountedBuffer.Adopt(array, array.Length);
+            else if (buffer is IMemoryOwner<byte> memoryOwner) lease = RefCountedBuffer.Adopt(memoryOwner, _length);
             return new RespRequest(
                 arr!,
                 lease,
@@ -418,11 +399,8 @@ namespace StackExchange.Redis.Protocol
         {
             var buffer = _buffer;
             _buffer = null;
-            if (!NoReturn)
-            {
-                if (buffer is byte[] arr) ArrayPool<byte>.Shared.Return(arr);
-                else if (buffer is IMemoryOwner<byte> owner) owner.Dispose();
-            }
+            if (buffer is byte[] arr) ArrayPool<byte>.Shared.Return(arr);
+            else if (buffer is IMemoryOwner<byte> owner) owner.Dispose();
         }
     }
 
