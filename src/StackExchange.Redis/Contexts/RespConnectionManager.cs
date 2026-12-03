@@ -101,8 +101,12 @@ namespace StackExchange.Redis
             _topology = new RespTopology(SeedTopology(multiplexer))
             {
                 // only worth an INFO REPLICATION per connection when there is something to prefer a
-                // replica OVER; a cluster learns the same thing from a reply it reads anyway
-                WantsRoles = multiplexer.RawConfig.EndPoints.Count > 1,
+                // replica OVER; a cluster learns the same thing from a reply it reads anyway. The endpoints the
+                // multiplexer was given, not the configured ones: a sentinel-managed connection is configured
+                // with the sentinel and handed the primary and replicas sentinel names - and its primary can
+                // move under it, which only a role read notices.
+                WantsRoles = multiplexer.EndPoints.Count > 1
+                    || (multiplexer.RawConfig.ServiceName is not null && !multiplexer.IsSentinel),
 
                 // and whatever it learns goes straight back out: IsReplica is what refuses a write
                 // client-side, so a role this core knows and the selector does not is a write that never
@@ -238,7 +242,7 @@ namespace StackExchange.Redis
             endpoint => Executor(database, endpoint),
             OnSlotMoved,
             OnTopologySuspect,
-            channel => SubscribedExecutor(database, channel),
+            (channel, flags) => SubscribedExecutor(database, channel, flags),
             // and the socket a redirected SUBSCRIBE belongs on, which is not the ordinary one. Without
             // this the fallback sends it to the target's ordinary executor, so a sharded subscribe that
             // follows a -MOVED puts the connection carrying ordinary commands into subscriber mode - and
@@ -529,11 +533,12 @@ namespace StackExchange.Redis
         /// <remarks>
         /// Borrowed from the multiplexer's subscription registry rather than kept here, for the same reason
         /// the slot map is: the subscriptions are the multiplexer's, and a second record of them would be a
-        /// second thing to get wrong. Null - no subscription, or no server for it - means "no preference",
-        /// and the publish routes on the channel's slot like anything else.
+        /// second thing to get wrong. Null - no subscription, no server for it, or one that does not suit the
+        /// publish's primary/replica demand (see <c>GetPublishServer</c>) - means "no preference", and the
+        /// publish routes on the channel's slot like anything else.
         /// </remarks>
-        private RespExecutorBase? SubscribedExecutor(int database, RedisChannel channel)
-            => _multiplexer.GetSubscribedServer(channel) is { } server
+        private RespExecutorBase? SubscribedExecutor(int database, RedisChannel channel, CommandFlags flags)
+            => _multiplexer.GetPublishServer(channel, flags) is { } server
                 ? Executor(database, server.EndPoint)
                 : null;
 
@@ -906,7 +911,7 @@ namespace StackExchange.Redis
             (command, commandAndKey) => ExceptionFactory.NoConnectionAvailable(
                 _multiplexer,
                 null,
-                _multiplexer.GetServerEndPoint(endpoint, ServerProvenance.Configured, activate: false),
+                ModelledServer(endpoint),
                 default,
                 command,
                 commandAndKey),
@@ -927,9 +932,15 @@ namespace StackExchange.Redis
         /// server already read. While both cores existed that record was what kept them agreeing; a second
         /// copy here would let two parts of the client disagree about the same server, which is the failure
         /// mode design notes section 9 set out to remove rather than reproduce.
+        /// <para>
+        /// <b>Looked up, never created.</b> These callbacks can outlive the server: a heartbeat role read that
+        /// captured an executor just before its endpoint was retired fails with "no connection", and describing
+        /// that failure through <c>GetServerEndPoint</c> re-created the retired server - back in the snapshot,
+        /// reconnecting to a node sentinel had told the client to leave.
+        /// </para>
         /// </remarks>
         private ServerEndPoint? ModelledServer(EndPoint endpoint)
-            => _multiplexer.GetServerEndPoint(endpoint, ServerProvenance.Configured, activate: false);
+            => _multiplexer.TryResolveServerEndPoint(endpoint);
 
         /// <summary>Announce that an endpoint's circuit breaker has judged it unhealthy.</summary>
         /// <param name="endpoint">The endpoint whose breaker tripped.</param>
@@ -1630,7 +1641,7 @@ namespace StackExchange.Redis
         /// the answer would profile the wrong session, or keep profiling after someone stopped.
         /// </remarks>
         private object? StartProfile(
-            RespPayloadOperation operation, RedisCommand command, CommandFlags flags, int database, EndPoint? endpoint)
+            IProfiledOperation operation, RedisCommand command, CommandFlags flags, int database, EndPoint? endpoint)
         {
             if (endpoint is null) return null;
 
@@ -1658,7 +1669,7 @@ namespace StackExchange.Redis
             // Claiming "interactive" would be right most of the time, which is not the same as right.
             profile.SetEnqueued(null);
 
-            operation.Profile = profile;
+            operation.Diagnostics.HostState = profile; // RespPayloadOperation.Profile, RespExecOperation.Profile
             return profile;
         }
 

@@ -16,6 +16,78 @@ namespace StackExchange.Redis
 
         private readonly ConcurrentDictionary<RedisChannel, Subscription> subscriptions = new();
 
+        // retired subscriptions the server may still hold (an unsubscribe was declined, timed out, never written, or
+        // deferred), until an unsubscribe is confirmed or the connection drops; see ProcessRetiringSubscriptions
+        private readonly ConcurrentDictionary<Subscription, RedisChannel> _retiringSubscriptions = new();
+        private int _subscribeRetryOwed; // a subscribe attempt failed since the last RetryFailedSubscriptions
+        private int _subscribeRetryErrorReported; // an exception in the retry sweep has been reported since it last ran clean
+
+        /// <summary>
+        /// Record that a subscribe attempt failed, so that the next heartbeat retries it, when the failure is one that can
+        /// pass; see <see cref="RetryFailedSubscriptions"/>.
+        /// </summary>
+        internal void OnSubscribeAttemptFailed(Exception? fault)
+        {
+            if (IsTransientSubscribeFault(fault)) MarkSubscribeRetryOwed();
+        }
+
+        // a subscription still wants a server: look again at the next heartbeat
+        internal void MarkSubscribeRetryOwed() => Volatile.Write(ref _subscribeRetryOwed, 1);
+
+        /// <summary>
+        /// Whether a failed subscribe is worth retrying: it timed out or was never written, its connection failed, or the
+        /// server refused it because of its own state at the time (<c>BUSY</c>, <c>LOADING</c>, <c>TRYAGAIN</c> and so on).
+        /// Anything else (<c>NOPERM</c>, say) would fail the same way every time.
+        /// </summary>
+        internal static bool IsTransientSubscribeFault(Exception? fault)
+        {
+            while (fault is AggregateException { InnerExceptions.Count: 1 } aggregate) fault = aggregate.InnerExceptions[0];
+            return fault switch
+            {
+                null or OperationCanceledException => true, // cancelled: never ran
+                RedisTimeoutException or TimeoutException or RedisConnectionException => true,
+                RedisServerException => new Availability.FaultContext(fault).NotApplied,
+                _ => false,
+            };
+        }
+
+        /// <summary>
+        /// Retry, from the heartbeat, the subscriptions a failed subscribe left without a server (#3371).
+        /// </summary>
+        /// <remarks>
+        /// A failed subscribe keeps its handler registered: the server may have applied it with only the reply lost, and
+        /// the registration is what restores the subscription when the subscription connection is replaced. Until then,
+        /// though, nothing retried it while that connection stayed up, so a subscribe declined with <c>BUSY</c> (say) left
+        /// the caller deaf indefinitely. This runs only after a failure, retries at most once per heartbeat, and only where
+        /// the subscription connection is up; one that is down restores its subscriptions when it reconnects. Only failures
+        /// that can pass are retried (see <see cref="IsTransientSubscribeFault"/>); a retry that fails that way records
+        /// another, so retries continue for as long as the server declines.
+        /// </remarks>
+        internal void RetryFailedSubscriptions()
+        {
+            if (_isDisposed || Interlocked.Exchange(ref _subscribeRetryOwed, 0) == 0) return;
+
+            var subscriber = DefaultSubscriber;
+            bool clean = true;
+            foreach (var pair in subscriptions)
+            {
+                try
+                {
+                    pair.Value.RetryFailedSubscribe(subscriber, pair.Key);
+                }
+                catch (Exception ex)
+                {
+                    clean = false;
+                    OnSubscribeAttemptFailed(ex);
+
+                    // report a fault that keeps recurring once, not on every heartbeat
+                    if (!_isDisposed && Interlocked.Exchange(ref _subscribeRetryErrorReported, 1) == 0) OnInternalError(ex);
+                }
+            }
+
+            if (clean) Volatile.Write(ref _subscribeRetryErrorReported, 0);
+        }
+
         internal ConcurrentDictionary<RedisChannel, Subscription> GetSubscriptions() => subscriptions;
         ConcurrentDictionary<RedisChannel, Subscription> IInternalConnectionMultiplexer.GetSubscriptions() => GetSubscriptions();
 
@@ -34,6 +106,22 @@ namespace StackExchange.Redis
                 return sub;
             }
         }
+
+        /// <summary>
+        /// Adds a handler and/or queue to the channel's subscription, creating one if there is none; never to one that
+        /// is being retired by a concurrent unsubscribe, see <see cref="Subscription.RegistrationLock"/>.
+        /// </summary>
+        internal Subscription AddToSubscription(in RedisChannel channel, CommandFlags flags, Action<RedisChannel, RedisValue>? handler, ChannelMessageQueue? queue)
+        {
+            while (true)
+            {
+                var sub = GetOrAddSubscription(channel, flags);
+                if (sub.TryAdd(handler, queue)) return sub;
+
+                // it was retired (and so removed) concurrently; looking it up again yields a fresh one
+            }
+        }
+
         internal bool TryGetSubscription(in RedisChannel channel, [NotNullWhen(true)] out Subscription? sub) => subscriptions.TryGetValue(channel, out sub);
         internal bool TryRemoveSubscription(in RedisChannel channel, [NotNullWhen(true)] out Subscription? sub)
         {
@@ -139,6 +227,31 @@ namespace StackExchange.Redis
         }
 
         /// <summary>
+        /// Gets which server to send a publish for this channel to: the server the channel is subscribed on, unless that
+        /// server does not satisfy the caller's primary/replica demand, in which case <see langword="null"/>, so that
+        /// normal server selection applies.
+        /// </summary>
+        /// <remarks>
+        /// A subscription stays where it was made, even after a role change (a subscription works on a replica too), so the
+        /// server it is on can be a replica by the time of a publish that demands a primary, or vice versa; sending the
+        /// publish there regardless would fail it, even though a suitable server is known (main #3357, #3380).
+        /// </remarks>
+        internal ServerEndPoint? GetPublishServer(in RedisChannel channel, CommandFlags flags)
+        {
+            var server = GetSubscribedServer(channel);
+            if (server is not null)
+            {
+                switch (CommandFlagsInternal.GetPrimaryReplicaFlags(flags))
+                {
+                    case CommandFlags.DemandMaster when server.IsReplica:
+                    case CommandFlags.DemandReplica when !server.IsReplica:
+                        return null;
+                }
+            }
+            return server;
+        }
+
+        /// <summary>
         /// Whether any subscription names this endpoint, whether or not it is connected there.
         /// </summary>
         /// <remarks>
@@ -183,6 +296,105 @@ namespace StackExchange.Redis
             }
         }
 
+        internal void TrackRetiringSubscription(Subscription sub, in RedisChannel channel)
+            => _retiringSubscriptions.TryAdd(sub, channel);
+
+        internal void UntrackRetiringSubscription(Subscription sub)
+            => _retiringSubscriptions.TryRemove(sub, out _);
+
+        internal int GetRetiringSubscriptionsCount() => _retiringSubscriptions.Count;
+
+        /// <summary>
+        /// Re-issue the unsubscribes of retired subscriptions the server may still hold - because it declined one
+        /// (<c>BUSY</c>, <c>LOADING</c>, <c>MASTERDOWN</c>), one timed out or was never written, or a subscribe was
+        /// still in flight - from the heartbeat and the restore paths, so that retries live as long as the multiplexer.
+        /// Without this, the server stays subscribed, pushing messages nothing receives, until the connection is
+        /// replaced.
+        /// </summary>
+        internal void ProcessRetiringSubscriptions()
+        {
+            if (_isDisposed || _retiringSubscriptions.IsEmpty) return;
+
+            foreach (var pair in _retiringSubscriptions)
+            {
+                var sub = pair.Key;
+                try
+                {
+                    sub.RemoveDisconnectedEndpoints();
+                    if (!sub.IsConnectedAny())
+                    {
+                        // nothing left to unsubscribe: a dropped connection took the registration with it
+                        _retiringSubscriptions.TryRemove(sub, out _);
+                        continue;
+                    }
+
+                    // only once a failure, timeout or deferral has been observed; not while a slow server's reply is
+                    // merely still on its way
+                    if (!sub.TryTakeUnsubscribeRetryNeeded()) continue;
+
+                    if (!sub.UnsubscribeRetiring(this, pair.Value))
+                    {
+                        _retiringSubscriptions.TryRemove(sub, out _);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (!_isDisposed) OnInternalError(ex);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Unsubscribe <paramref name="retired"/> from <paramref name="server"/>, unless a newer subscription to the same
+        /// channel owns that server, or may yet claim it.
+        /// </summary>
+        /// <remarks>
+        /// Issued while holding <c>lock (subscriptions)</c>, so that a fresh <see cref="GetOrAddSubscription"/> for the
+        /// channel writes its <c>SUBSCRIBE</c> after this <c>UNSUBSCRIBE</c>, not before it. A restore that moves an existing
+        /// subscription onto the server without that lock is corrected when the reply arrives (see
+        /// <c>Subscription.SendAsync</c>).
+        /// </remarks>
+        internal void TryUnsubscribeRetiringServer(Subscription retired, in RedisChannel channel, ServerEndPoint server)
+        {
+            if (_isDisposed || !retired.IsLiveOn(server)) return;
+
+            lock (subscriptions)
+            {
+                if (subscriptions.TryGetValue(channel, out var active) && !active.IsRetired)
+                {
+                    if (active.IsConnectedTo(server.EndPoint))
+                    {
+                        // a newer subscription holds the channel on this server; client and server agree
+                        retired.TryRemoveEndpoint(server);
+                        return;
+                    }
+
+                    if (!active.DoesNotWantServer(server))
+                    {
+                        // the newer one is still connecting, and may land here: look again at the next heartbeat
+                        retired.MarkUnsubscribeRetryNeeded();
+                        TrackRetiringSubscription(retired, channel);
+                        return;
+                    }
+                }
+
+                try
+                {
+                    // fire-and-forget for the caller (we may be on a reader, which must not block), observed all the
+                    // same, so that a declined one comes back here through OnUnsubscribeIncomplete
+                    _ = retired.SendAsync(DefaultSubscriber, channel, SubscriptionAction.Unsubscribe, CommandFlags.FireAndForget, server);
+                }
+                catch (Exception ex)
+                {
+                    if (_isDisposed) return;
+
+                    retired.MarkUnsubscribeRetryNeeded();
+                    TrackRetiringSubscription(retired, channel);
+                    OnInternalError(ex);
+                }
+            }
+        }
+
         /// <summary>
         /// Updates all subscriptions re-evaluating their state.
         /// This clears the current server if it's not connected, prepping them to reconnect.
@@ -192,6 +404,13 @@ namespace StackExchange.Redis
             foreach (var pair in subscriptions)
             {
                 pair.Value.RemoveDisconnectedEndpoints();
+            }
+
+            foreach (var pair in _retiringSubscriptions)
+            {
+                var sub = pair.Key;
+                sub.RemoveDisconnectedEndpoints();
+                if (!sub.IsConnectedAny()) _retiringSubscriptions.TryRemove(sub, out _);
             }
         }
 
@@ -206,6 +425,7 @@ namespace StackExchange.Redis
             var subscriber = DefaultSubscriber;
             foreach (var pair in subscriptions)
             {
+                if (pair.Value.IsRetired) continue;
                 try
                 {
                     count += pair.Value.EnsureSubscribedToServer(subscriber, pair.Key, flags, true);
@@ -215,6 +435,8 @@ namespace StackExchange.Redis
                     OnInternalError(ex);
                 }
             }
+
+            ProcessRetiringSubscriptions();
             return count;
         }
 
@@ -486,13 +708,14 @@ namespace StackExchange.Redis
             ThrowIfNull(channel);
             if (handler == null && queue == null) { return 0; }
 
-            var sub = multiplexer.GetOrAddSubscription(channel, flags);
-            sub.Add(handler, queue);
+            var sub = multiplexer.AddToSubscription(channel, flags, handler, queue);
             return sub.EnsureSubscribedToServer(this, channel, flags, false);
         }
 
         internal void ResubscribeToServer(Subscription sub, in RedisChannel channel, ServerEndPoint serverEndPoint, string cause)
         {
+            if (sub.IsRetired) return;
+
             // conditional: only if that's the server we were connected to, or "none"; we don't want to end up duplicated
             if (sub.TryRemoveEndpoint(serverEndPoint) || !sub.IsConnectedAny())
             {
@@ -533,8 +756,7 @@ namespace StackExchange.Redis
             ThrowIfNull(channel);
             if (handler == null && queue == null) { return CompletedTask<int>.Default(null); }
 
-            var sub = multiplexer.GetOrAddSubscription(channel, flags);
-            sub.Add(handler, queue);
+            var sub = multiplexer.AddToSubscription(channel, flags, handler, queue);
             return sub.EnsureSubscribedToServerAsync(this, channel, flags, false, server);
         }
 
@@ -546,11 +768,17 @@ namespace StackExchange.Redis
         public bool Unsubscribe(in RedisChannel channel, Action<RedisChannel, RedisValue>? handler, ChannelMessageQueue? queue, CommandFlags flags)
         {
             ThrowIfNull(channel);
-            // Unregister the subscription handler/queue, and if that returns true (last handler removed), also disconnect from the server
-            // ReSharper disable once SimplifyConditionalTernaryExpression
-            return UnregisterSubscription(channel, handler, queue, out var sub)
-                ? sub.UnsubscribeFromServer(this, channel, flags, false)
-                : true;
+            if (!multiplexer.TryGetSubscription(channel, out var sub)) return true;
+
+            // Unregister the subscription handler/queue, and if that returns true (last handler removed), also disconnect from the server;
+            // the latter while still holding the lock, see RetireIfEmpty
+            lock (sub.RegistrationLock)
+            {
+                // ReSharper disable once SimplifyConditionalTernaryExpression
+                return RetireIfEmpty(sub, handler, queue)
+                    ? UnsubscribeFromServerThenRemove(channel, sub, flags)
+                    : true;
+            }
         }
 
         Task ISubscriber.UnsubscribeAsync(RedisChannel channel, Action<RedisChannel, RedisValue>? handler, CommandFlags flags)
@@ -559,36 +787,69 @@ namespace StackExchange.Redis
         public Task<bool> UnsubscribeAsync(in RedisChannel channel, Action<RedisChannel, RedisValue>? handler, ChannelMessageQueue? queue, CommandFlags flags)
         {
             ThrowIfNull(channel);
-            // Unregister the subscription handler/queue, and if that returns true (last handler removed), also disconnect from the server
-            return UnregisterSubscription(channel, handler, queue, out var sub)
-                ? sub.UnsubscribeFromServerAsync(this, channel, flags, asyncState, false)
-                : CompletedTask<bool>.Default(asyncState);
+            if (!multiplexer.TryGetSubscription(channel, out var sub)) return CompletedTask<bool>.Default(asyncState);
+
+            // Unregister the subscription handler/queue, and if that returns true (last handler removed), also disconnect from the server;
+            // the latter is issued (though not awaited) while still holding the lock, see RetireIfEmpty
+            lock (sub.RegistrationLock)
+            {
+                return RetireIfEmpty(sub, handler, queue)
+                    ? UnsubscribeFromServerThenRemoveAsync(channel, sub, flags)
+                    : CompletedTask<bool>.Default(asyncState);
+            }
         }
 
         /// <summary>
-        /// Unregisters a handler or queue and returns if we should remove it from the server.
+        /// Unregisters a handler or queue, and retires the subscription if that was its last one; must be called while
+        /// holding the subscription's <see cref="Subscription.RegistrationLock"/>. If it returns <see langword="true"/>, the
+        /// caller must then - still holding the lock - issue the unsubscribe command to the server, and only *then* remove
+        /// the subscription from the multiplexer (see <see cref="UnsubscribeFromServerThenRemove"/>). That way, a concurrent
+        /// subscribe to the same channel still finds this subscription until the unsubscribe command has been issued, and
+        /// so has to wait for the lock (only to find it retired, and to look up a fresh one); so its subscribe command is
+        /// issued after the unsubscribe command, rather than being able to overtake it and leave the server unsubscribed.
         /// </summary>
         /// <returns><see langword="true"/> if we should remove the subscription from the server, <see langword="false"/> otherwise.</returns>
-        private bool UnregisterSubscription(in RedisChannel channel, Action<RedisChannel, RedisValue>? handler, ChannelMessageQueue? queue, [NotNullWhen(true)] out Subscription? sub)
+        private static bool RetireIfEmpty(Subscription sub, Action<RedisChannel, RedisValue>? handler, ChannelMessageQueue? queue)
         {
-            ThrowIfNull(channel);
-            if (multiplexer.TryGetSubscription(channel, out sub))
+            if (sub.IsRetired) return false; // already retired (and removed) concurrently
+
+            if ((handler == null) & (queue == null))
             {
-                if ((handler == null) & (queue == null))
-                {
-                    // This was a blanket wipe, so clear it completely
-                    sub.MarkCompleted();
-                    multiplexer.TryRemoveSubscription(channel, out _);
-                    return true;
-                }
-                else if (sub.Remove(handler, queue))
-                {
-                    // Or this was the last handler and/or queue, which also means unsubscribe
-                    multiplexer.TryRemoveSubscription(channel, out _);
-                    return true;
-                }
+                // This was a blanket wipe, so clear it completely
+                sub.MarkCompleted();
             }
-            return false;
+            else if (!sub.Remove(handler, queue))
+            {
+                // Not the last handler and/or queue, so the subscription stays
+                return false;
+            }
+
+            sub.MarkRetired();
+            return true;
+        }
+
+        private bool UnsubscribeFromServerThenRemove(in RedisChannel channel, Subscription sub, CommandFlags flags)
+        {
+            try
+            {
+                return sub.UnsubscribeFromServer(this, channel, flags, false);
+            }
+            finally
+            {
+                multiplexer.TryRemoveSubscription(channel, out _);
+            }
+        }
+
+        private Task<bool> UnsubscribeFromServerThenRemoveAsync(in RedisChannel channel, Subscription sub, CommandFlags flags)
+        {
+            try
+            {
+                return sub.UnsubscribeFromServerAsync(this, channel, flags, asyncState, false);
+            }
+            finally
+            {
+                multiplexer.TryRemoveSubscription(channel, out _);
+            }
         }
 
         // TODO: We need a new api to support SUNSUBSCRIBE all. Calling this now would unsubscribe both sharded and unsharded channels.
@@ -598,10 +859,13 @@ namespace StackExchange.Redis
             var subs = multiplexer.GetSubscriptions();
             foreach (var pair in subs)
             {
-                if (subs.TryRemove(pair.Key, out var sub))
+                var sub = pair.Value;
+                lock (sub.RegistrationLock)
                 {
-                    sub.MarkCompleted();
-                    sub.UnsubscribeFromServer(this, pair.Key, flags, false);
+                    if (RetireIfEmpty(sub, null, null))
+                    {
+                        UnsubscribeFromServerThenRemove(pair.Key, sub, flags);
+                    }
                 }
             }
         }
@@ -613,10 +877,13 @@ namespace StackExchange.Redis
             var subs = multiplexer.GetSubscriptions();
             foreach (var pair in subs)
             {
-                if (subs.TryRemove(pair.Key, out var sub))
+                var sub = pair.Value;
+                lock (sub.RegistrationLock)
                 {
-                    sub.MarkCompleted();
-                    last = sub.UnsubscribeFromServerAsync(this, pair.Key, flags, asyncState, false);
+                    if (RetireIfEmpty(sub, null, null))
+                    {
+                        last = UnsubscribeFromServerThenRemoveAsync(pair.Key, sub, flags);
+                    }
                 }
             }
             return last ?? CompletedTask<bool>.Default(asyncState);

@@ -431,6 +431,28 @@ namespace StackExchange.Redis
                     return true;
                 }
             }
+            else if (message is RespExecOperation exec)
+            {
+                exec.Profile?.SetResponseReceived();
+            }
+
+            // A node we still treat as a primary answering READONLY: the role view is stale, and every write until
+            // the periodic role check (ConfigCheckSeconds) would be refused.
+            if (frame.Length > 1 && (RespPrefix)frame[0] == RespPrefix.SimpleError && frame.Slice(1).StartsWith("READONLY"u8)
+                && Server is { IsReplica: false } demoted)
+            {
+                if (demoted.Multiplexer.IsSentinelManaged)
+                {
+                    // Only mark the local role here; the sentinel owner's heartbeat resolves the primary, and no
+                    // reconfigure starts on the read loop.
+                    demoted.MarkAsReplicaWithoutReconfigure();
+                }
+                else
+                {
+                    // no sentinel to ask: re-read roles now
+                    demoted.OnReadOnlyReply();
+                }
+            }
 
             // one byte of work for every reply that is not an error, which is nearly all of them
             if (!RespRedirect.TryParse(frame, out var redirect)) return false;
