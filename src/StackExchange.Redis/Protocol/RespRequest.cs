@@ -193,7 +193,7 @@ namespace StackExchange.Redis.Protocol
         /// </remarks>
         internal bool TryShare(MemoryPool<byte>? pool, out ReadOnlyMemory<byte> memory, out IDisposable? owner)
         {
-            if (_lease is { } lease && lease.BufferPool == pool && _array is { } array && lease.TryAddRef())
+            if (_lease is { } lease && (lease.IsFixed || lease.BufferPool == pool) && _array is { } array && lease.TryAddRef())
             {
                 memory = new ReadOnlyMemory<byte>(array, _offset, _length);
                 owner = lease; // disposing a RefCountedBuffer releases one reference
