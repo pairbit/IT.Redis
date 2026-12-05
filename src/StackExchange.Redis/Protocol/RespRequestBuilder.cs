@@ -19,7 +19,7 @@ namespace StackExchange.Redis.Protocol
     /// compiler-supplied <c>formattedCount</c> the argument count. See <c>design/interpolated-resp-writer.md</c>.
     /// </remarks>
     [InterpolatedStringHandler]
-    public ref struct RespRequestBuilder
+    public ref partial struct RespRequestBuilder
     {
         /// <summary>'*' plus an int32 text form plus CRLF; reserved at the front so the header can be
         /// back-filled right-aligned once the final argument count is known.</summary>
@@ -52,6 +52,7 @@ namespace StackExchange.Redis.Protocol
         private bool _hasCommand;
         private RedisCommand _command; // the command's IDENTITY, for routing and diagnostics; the
                                        // bytes are already written, so this is never used to render
+        private Holder? _holder; // set while taken from a holder, which owns the buffer meanwhile
 
         /// <summary>Compose against a database context.</summary>
         /// <param name="literalLength">Total length of the literal segments; compiler-supplied.</param>
@@ -743,6 +744,44 @@ namespace StackExchange.Redis.Protocol
         /// </remarks>
         public void AppendFormatted(string? value) => AppendFormatted(value.AsRedisValue());
 
+        /// <summary>Append an integer argument.</summary>
+        /// <param name="value">The value.</param>
+        /// <remarks>
+        /// <para>
+        /// <b>An exact match, so an <see cref="int"/> hole binds here on every language version.</b>
+        /// Without it the nearest candidates are <see cref="AppendFormatted(long?)"/> and
+        /// <see cref="AppendFormatted(float)"/>: an <c>int</c> converts implicitly to both and neither is
+        /// better. That used to be settled by <see cref="OverloadResolutionPriorityAttribute"/> on the
+        /// <c>long?</c> overload, which C# 12 and earlier ignore - and C# 12 is the default on .NET 8 - so
+        /// <c>$"{cmd}{key}{5}"</c> was CS0121 there. The narrower types (<see cref="short"/>,
+        /// <see cref="byte"/> and so on) land here too, since <c>int</c> is a better target than either;
+        /// <see cref="uint"/> lands on <see cref="AppendFormatted(long)"/>.
+        /// </para>
+        /// <para>
+        /// <b>And no priority attribute now</b>, on this or on <c>long?</c>: the priority is applied before
+        /// betterness, so a <c>long?</c> that outranked these would take every integer hole on C# 13 and
+        /// later - including its own call to <see cref="AppendFormatted(long)"/>, which recursed until the
+        /// stack overflowed.
+        /// </para>
+        /// <para>
+        /// <b>Written straight into the frame</b> rather than through <see cref="RedisValue"/>: no
+        /// storage-type switch to measure it and a second to copy it, and small values - the counts,
+        /// indexes and limits that are most of what goes in an integer hole - take a fast path.
+        /// </para>
+        /// </remarks>
+        public void AppendFormatted(int value) => AppendFormatted((long)value);
+
+        /// <inheritdoc cref="AppendFormatted(int)"/>
+        public void AppendFormatted(long value)
+        {
+            DemandCommand();
+            Ensure(BulkReservation(Format.MaxInt64TextLen));
+            var span = _buffer.AsSpan(_offset);
+            span[0] = (byte)'$';
+            _offset += RespWire.WriteRaw(span, value, withLengthPrefix: true, offset: 1); // {len} CRLF {value} CRLF
+            CountArguments();
+        }
+
         /// <summary>
         /// Append an optional number: the value when it has one, and <b>nothing at all</b> when it does
         /// not - no argument, and nothing added to the argument count.
@@ -762,13 +801,14 @@ namespace StackExchange.Redis.Protocol
         /// <para>
         /// <see cref="long"/> rather than one overload per width, because the lifted implicit conversion
         /// carries <c>int?</c> here - and beats the user-defined conversion to <see cref="RedisValue"/>,
-        /// so a nullable hole binds to this without the caller asking.
+        /// so a nullable hole binds to this without the caller asking. Unlike the non-nullable
+        /// <see cref="int"/>, it needs no exact overload to compile on C# 12: <c>long?</c> is a better
+        /// target than <c>float?</c>, because one converts to the other and not back.
         /// </para>
         /// </remarks>
-        [OverloadResolutionPriority(1)] // integral holes prefer this over the float overload below
         public void AppendFormatted(long? value)
         {
-            if (value is long actual) AppendFormatted((RedisValue)actual);
+            if (value is long actual) AppendFormatted(actual);
         }
 
         /// <summary>Append an unsigned 64-bit argument.</summary>
@@ -792,10 +832,10 @@ namespace StackExchange.Redis.Protocol
         /// were never in the value: <c>1.5e20f</c> went out as <c>1.500000030061316E+20</c>, the double
         /// nearest that float rather than the float the caller wrote.
         /// <para>
-        /// This overload is only viable because <see cref="AppendFormatted(long?)"/> carries
-        /// <see cref="OverloadResolutionPriorityAttribute"/>: without it every <see cref="int"/> hole
-        /// becomes ambiguous between <c>long?</c> and <c>float</c>, since an <c>int</c> converts
-        /// implicitly to both and neither is better. The priority says which one an integer means.
+        /// This overload is only viable because the integer holes are settled elsewhere: an <see cref="int"/>
+        /// converts implicitly to both <c>long?</c> and <c>float</c>, and neither is better. The exact
+        /// <see cref="AppendFormatted(int)"/> and <see cref="AppendFormatted(long)"/> decide it, on every
+        /// language version, by being better targets than either.
         /// </para>
         /// </remarks>
         public void AppendFormatted(float value)
@@ -905,6 +945,7 @@ namespace StackExchange.Redis.Protocol
         public RespRequestFrame Complete()
         {
             if (!_hasCommand) Throw(ref this);
+            if (_holder is { } holder && !holder.Release(_buffer)) ThrowHolderDisposed(ref this);
 
             // the writer's own limit, applied in the writer's terms: it counts arguments WITHOUT the
             // command and adds one for the header, whereas _args already includes it. Checked here rather
@@ -923,6 +964,7 @@ namespace StackExchange.Redis.Protocol
 
             var frame = new RespRequestFrame(_buffer, start, _offset - start, _args, _slot, PackKeyMarks(), _command, _context.Database);
             _buffer = null!; // ownership transferred to the frame
+            _holder = null;
             return frame;
 
             [MethodImpl(MethodImplOptions.NoInlining), DoesNotReturn]
@@ -940,12 +982,21 @@ namespace StackExchange.Redis.Protocol
         /// </remarks>
         internal readonly bool BufferReturned => _buffer is null;
 
+        /// <summary>The current buffer, for tests that follow it through a growth.</summary>
+        internal readonly byte[]? BufferForTests => _buffer;
+
         /// <summary>Return the buffer to the pool, if it has not already been handed to a frame.</summary>
+        /// <remarks>
+        /// A builder taken from a <see cref="Holder"/> hands its buffer back through the holder,
+        /// which owns it meanwhile; if the holder has already been disposed, it has already returned it.
+        /// </remarks>
         public void Dispose()
         {
             var buffer = _buffer;
+            var holder = _holder;
             _buffer = null!;
-            if (buffer is not null) ArrayPool<byte>.Shared.Return(buffer);
+            _holder = null;
+            if (buffer is not null && (holder is null || holder.Release(buffer))) ArrayPool<byte>.Shared.Return(buffer);
         }
 
         /// <summary>Refuse to write an argument before the command.</summary>
@@ -1140,10 +1191,16 @@ namespace StackExchange.Redis.Protocol
             [MethodImpl(MethodImplOptions.NoInlining)]
             static void Grow(scoped ref RespRequestBuilder @this, int extra)
             {
+                // taken from a holder: the holder owns the buffer, so it has to learn of the swap - or its Dispose
+                // would return the old one a second time, and leak the new one
+                var holder = @this._holder;
+                if (holder is not null && !holder.Owns(@this._buffer)) ThrowHolderDisposed(ref @this);
+
                 var bigger = ArrayPool<byte>.Shared.Rent(Math.Max(@this._buffer.Length * 2, @this._offset + extra));
                 Buffer.BlockCopy(@this._buffer, 0, bigger, 0, @this._offset);
                 ArrayPool<byte>.Shared.Return(@this._buffer);
                 @this._buffer = bigger;
+                holder?.Regrown(bigger);
             }
         }
     }
