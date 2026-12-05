@@ -630,9 +630,8 @@ namespace StackExchange.Redis
         /// </remarks>
         internal void Attach(in RespRequest request, CancellationToken cancellationToken, MemoryPool<byte>? pool = null)
         {
-            // Shared only when no pool was configured: sharing keeps the builder's ArrayPool array alive until the
-            // write, and a caller who configured RequestBufferPool asked for that memory to be theirs. Copying costs
-            // one memcpy of a large request, and only for them; everyone else keeps the zero-copy hand-off.
+            // This is performed if the request is fixed or
+            // if the request has already been taken from the pool.
             if (request.TryShare(pool, out var memory, out var owner))
             {
                 _flags = request.Flags;
