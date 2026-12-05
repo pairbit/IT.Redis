@@ -783,19 +783,20 @@ namespace StackExchange.Redis
             return payload;
         }
 
-        protected override RespPayload ParseFrame(in ReadOnlySequence<byte> frame)
+        protected override RespPayload ParseFrame(in ReadOnlySequence<byte> frame, MemoryPool<byte>? pool = null)
         {
-            var length = checked((int)frame.Length);
-            var buffer = ArrayPool<byte>.Shared.Rent(length);
-            try
+            if (pool != null)
             {
-                frame.CopyTo(buffer);
-                return Stamp(RespPayload.Create(new ReadOnlySpan<byte>(buffer, 0, length)));
+                var length = checked((int)frame.Length);
+                if (length <= pool.MaxBufferSize)
+                {
+                    var buffer = RefCountedBuffer.Rent(length, pool);
+                    frame.CopyTo(buffer.GetSpan());
+                    return Stamp(new RespPayload(buffer, 0, length));
+                }
             }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(buffer);
-            }
+
+            return Stamp(RespPayload.Create(frame));
         }
 
         /// <summary>Await and throw away an operation's reply, so it recycles.</summary>
