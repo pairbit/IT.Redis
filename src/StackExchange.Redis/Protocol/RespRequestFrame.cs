@@ -1,7 +1,7 @@
 ﻿using System;
 using System.Buffers;
-using System.Diagnostics;
-using System.Runtime.InteropServices;
+using System.Diagnostics.CodeAnalysis;
+using RESPite;
 using RESPite.Buffers;
 
 namespace StackExchange.Redis.Protocol
@@ -28,26 +28,11 @@ namespace StackExchange.Redis.Protocol
         internal const int SlotBits = 31;
         internal const ulong SlotMask = (1UL << SlotBits) - 1;
 
-        private object? _buffer;
+        private byte[]? _buffer;
         private readonly int _start;
         private readonly int _length;
         private readonly ulong _keyMarks;
         private int _hash; // 0 until the cache first asks; see AsHashedLookupKey
-
-        private readonly byte[]? Array
-        {
-            get
-            {
-                var buffer = _buffer;
-                if (buffer == null) return null;
-                if (buffer is byte[] array) return array;
-                if (buffer is IMemoryOwner<byte> memoryOwner && MemoryMarshal.TryGetArray((ReadOnlyMemory<byte>)memoryOwner.Memory, out var segment))
-                {
-                    return segment.Array!;
-                }
-                throw new InvalidOperationException();
-            }
-        }
 
         internal RespRequestFrame(byte[] buffer, int start, int length, int argCount, int slot, ulong keyMarks, RedisCommand command, int database = -1)
         {
@@ -106,7 +91,7 @@ namespace StackExchange.Redis.Protocol
         public int Slot { get; }
 
         /// <summary>The rendered frame.</summary>
-        public readonly ReadOnlySpan<byte> Span => new(Array, _start, _length);
+        public readonly ReadOnlySpan<byte> Span => new(_buffer, _start, _length);
 
         /// <summary>True when there were more keys than the inline marks can hold, so recovering them needs a walk.</summary>
         public readonly bool KeysNeedScan => (_keyMarks & OverflowFlag) != 0;
@@ -163,7 +148,7 @@ namespace StackExchange.Redis.Protocol
         /// once per frame should cache the result.
         /// </remarks>
         public readonly int TryGetKeys(scoped Span<KeyRange> target)
-            => ResolveKeys(Array!, _start, _length, _keyMarks, target);
+            => ResolveKeys(_buffer!, _start, _length, _keyMarks, target);
 
         /// <summary>
         /// As <see cref="TryGetKeys"/>, for a caller holding the buffer and marks rather than a frame -
@@ -288,7 +273,7 @@ namespace StackExchange.Redis.Protocol
         }
 
         /// <summary>Resolve a <see cref="KeyRange"/> against the underlying buffer.</summary>
-        public readonly ReadOnlySpan<byte> GetKey(in KeyRange range) => new(Array, range.Offset, range.Length);
+        public readonly ReadOnlySpan<byte> GetKey(in KeyRange range) => new(_buffer, range.Offset, range.Length);
 
         /// <summary>
         /// Given the buffer-absolute offset of a fragment's '$', parse the self-describing length and return
@@ -333,15 +318,10 @@ namespace StackExchange.Redis.Protocol
         internal RespRequest Detach(CommandFlags flags, byte[]? prefix)
         {
             var buffer = _buffer ?? throw new ObjectDisposedException(nameof(RespRequestFrame));
-            var arr = Array;
             _buffer = null; // ownership moves to the lease
-
-            RefCountedBuffer? lease = null;
-            if (buffer is byte[] array) lease = RefCountedBuffer.Adopt(array, array.Length);
-            else if (buffer is IMemoryOwner<byte> memoryOwner) lease = RefCountedBuffer.Adopt(memoryOwner, _length);
             return new RespRequest(
-                arr!,
-                lease,
+                buffer,
+                RefCountedBuffer.Adopt(buffer, buffer.Length),
                 _start,
                 _length,
                 _keyMarks,
@@ -378,10 +358,9 @@ namespace StackExchange.Redis.Protocol
         /// <param name="prefix">A frame to write ahead of the request, or null; see <see cref="RespRequest.Prefix"/>.</param>
         internal RespRequest AsLookupKey(CommandFlags flags, byte[]? prefix)
         {
-            var array = Array ?? throw new ObjectDisposedException(nameof(RespRequestFrame));
-
+            var buffer = _buffer ?? throw new ObjectDisposedException(nameof(RespRequestFrame));
             return new RespRequest(
-                array,
+                buffer,
                 lease: null,
                 _start,
                 _length,
@@ -435,8 +414,7 @@ namespace StackExchange.Redis.Protocol
         {
             var buffer = _buffer;
             _buffer = null;
-            if (buffer is byte[] arr) ArrayPool<byte>.Shared.Return(arr);
-            else if (buffer is IMemoryOwner<byte> owner) owner.Dispose();
+            if (buffer is not null) ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 
